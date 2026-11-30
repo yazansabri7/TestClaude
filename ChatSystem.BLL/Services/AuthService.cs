@@ -1,0 +1,535 @@
+﻿using Azure.Core;
+using ChatSystem.BLL.Interfaces;
+using ChatSystem.DAL.Models;
+using ChatSystem.DAL.Repository.Interfaces;
+using ChatSystem.DAL.Transaction.Interface;
+using ChatSystem.DTO;
+using ChatSystem.DTO.DtoRequests;
+using ChatSystem.DTO.DtoResponce;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.UI.Services;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace ChatSystem.BLL.Services
+{
+    public class AuthService : IAuthService
+    {
+        private readonly UserManager<ApplicationUser> _userManager;
+        private readonly IJwtService _jwtService;
+        private readonly IDoctorRepository _doctorRepository;
+        private readonly IUnitOfWork _unitOfWork;
+        private readonly IEmailSender _emailSender;
+        private readonly IPatientRepository _patientRepository;
+        private readonly SignInManager<ApplicationUser> _signInManager;
+        private readonly IFileService _fileService;
+
+        public AuthService(UserManager<ApplicationUser> userManager
+            , IJwtService jwtService, IDoctorRepository doctorRepository
+            , IUnitOfWork unitOfWork
+            ,IEmailSender emailSender
+            ,IPatientRepository patientRepository
+            ,SignInManager<ApplicationUser> signInManager
+            ,IFileService fileService)
+        {
+            _jwtService = jwtService;
+            _userManager = userManager;
+            _doctorRepository = doctorRepository;
+            _unitOfWork = unitOfWork;
+            _emailSender = emailSender;
+            _patientRepository = patientRepository;
+            _signInManager = signInManager;
+            _fileService = fileService;
+        }
+        public async Task<LoginResponse> Login(LoginRequest loginDto)
+        {
+            try
+            {
+                var user = await _userManager.FindByEmailAsync(loginDto.Email);
+                if (user is null)
+                {
+                    return new LoginResponse
+                    {
+                        Success = false,
+                        Message = "Invalid email or password"
+                    };
+                }
+                if(await _userManager.IsLockedOutAsync(user))
+                {
+                    return new LoginResponse
+                    {
+                        Success = false,
+                        Message = "Account is locked out , please try again later"
+                    };
+                }
+                var result = await _signInManager.CheckPasswordSignInAsync(user, loginDto.Password, true);
+
+                if(result.IsLockedOut)
+                {
+                    return new LoginResponse
+                    {
+                        Success = false,
+                        Message = "Account is locked duo to multiple failed login attempts"
+                    };
+                }
+                else if(result.IsNotAllowed)
+                {
+                    return new LoginResponse
+                    {
+                        Success = false,
+                        Message = "Email is not confirmed , please confirm your email"
+                    };
+                }
+                if (!result.Succeeded)
+                {
+                    return new LoginResponse
+                    {
+                        Success = false,
+                        Message = "Invalid email or password",
+                        Errors = new List<string>() {result.ToString() }
+                    };
+                }
+                var token = await _jwtService.GenerateTokenAsync(user);
+                var refreshToken = _jwtService.GenerateRefreshToken();
+                user.RefreshToken = refreshToken;
+                user.RefreshTokenExpiration = DateTime.UtcNow.AddDays(7);
+                await _userManager.UpdateAsync(user);
+                return new LoginResponse
+                {
+                    Success = true,
+                    Message = "Login successful",
+                    Token = token,
+                    RefreshToken = refreshToken
+                };
+            }
+            catch (Exception ex) 
+            { 
+               return new LoginResponse
+               {
+                   Success = false,
+                   Message = "Login failed",
+                   Errors = new List<string> { ex.Message }
+               };
+            }
+        }
+
+        public async Task<RegisterResponse> RegisterDoctor(RegisterDoctorRequest registerDto , HttpRequest request)
+        {
+            if (registerDto.Password != registerDto.ConfirmPassword) {
+                return new RegisterResponse
+                {
+                    Success = false,
+                    Message = "Password and Confirm Password do not match"
+                };
+            } 
+
+            var ExistingEmail = await _userManager.FindByEmailAsync(registerDto.Email);
+            if (ExistingEmail is not null) {
+                return new RegisterResponse
+                {
+                    Success = false,
+                    Message = "this Email is already exist"
+                };
+            }
+            var user=new ApplicationUser()
+            {
+                UserName = registerDto.UserName,
+                Email = registerDto.Email,
+                FullName = registerDto.FullName,
+                PhoneNumber = registerDto.PhoneNumber,
+                City = registerDto.City,
+                DateOfBirth = registerDto.DateOfBirth,
+                Gender = registerDto.Gender,
+                
+            };
+                await _unitOfWork.BeginTransactionAsync();
+            try
+            {
+                var result = await _userManager.CreateAsync(user, registerDto.Password);
+                if (!result.Succeeded)
+                {
+                    await _unitOfWork.RollbackAsync();
+                    return new RegisterResponse
+                    {
+                        Success = false,
+                        Message = "Failed to create user",
+                        Errors = result.Errors.Select(e => e.Description).ToList()
+                    };
+                }
+                await _userManager.AddToRoleAsync(user, "Doctor");
+                var token = await _userManager.GenerateEmailConfirmationTokenAsync(user);
+                token = Uri.EscapeDataString(token);
+                var emailUrl = $"{request.Scheme}://{request.Host}/api/Account/ConfirmEmail?&token={token}&userId={user.Id}";
+                await _emailSender.SendEmailAsync(user.Email, "Welcome to ChatSystem", $"<h1>Welcome {user.FullName} to ChatSystem</h1>" + $"<a href='{emailUrl}'>Confirm Email</a>");
+
+
+
+                var doctor = new Doctor
+                {
+                    UserId = user.Id,
+                    Specialization = registerDto.Specialization,
+                    Certificate = registerDto.Certificate
+                };
+                await _doctorRepository.Create(doctor);
+
+                await _unitOfWork.CommitAsync();
+
+            }
+            catch(Exception ex)
+            {
+                await _unitOfWork.RollbackAsync();
+                return new RegisterResponse
+                {
+                    Success = false,
+                    Message = "Failed to register doctor",
+                    Errors = new List<string> { ex.Message }
+                };
+            }
+            return new RegisterResponse
+            {
+                Success = true,
+                Message = "Doctor registered successfully"
+            };
+
+        }
+
+        public async Task<RegisterResponse> RegisterPatient(RegisterPatientRequest registerPatientDto ,HttpRequest request)
+        {
+            if (registerPatientDto.Password != registerPatientDto.ConfirmPassword)
+            {
+                return new RegisterResponse
+                {
+                    Success = false,
+                    Message = "Password and Confirm Password do not match"
+                };
+            }
+            var existingEmail = await _userManager.FindByEmailAsync(registerPatientDto.Email);
+            if (existingEmail is not null)
+            {
+                return new RegisterResponse
+                {
+                    Success = false,
+                    Message = "this Email is already exist"
+                };
+            }
+            var user = new ApplicationUser()
+            {
+                UserName = registerPatientDto.UserName,
+                Email = registerPatientDto.Email,
+                FullName = registerPatientDto.FullName,
+                DateOfBirth = registerPatientDto.DateOfBirth,
+                Gender = registerPatientDto.Gender,
+                City = registerPatientDto.City,
+                PhoneNumber = registerPatientDto.PhoneNumber
+            };
+            try
+            {
+                await _unitOfWork.BeginTransactionAsync();
+                var result = await _userManager.CreateAsync(user, registerPatientDto.Password);
+                if (!result.Succeeded)
+                {
+                    await _unitOfWork.RollbackAsync();
+                    return new RegisterResponse
+                    {
+                        Success = false,
+                        Message = "Failed to create user",
+                        Errors = result.Errors.Select(e => e.Description).ToList()
+                    };
+                }
+                await _userManager.AddToRoleAsync(user, "Patient");
+                var token = await _userManager.GenerateEmailConfirmationTokenAsync(user);
+                token = Uri.EscapeDataString(token);
+                var emailUrl = $"{request.Scheme}://{request.Host}/api/Account/ConfirmEmail?&token={token}&userId={user.Id}";
+                await _emailSender.SendEmailAsync(user.Email, "Welcome to ChatSystem", $"<h1>Welcome {user.FullName} to ChatSystem</h1>" + $"<a href='{emailUrl}'>Confirm Email</a>");
+                var patient = new Patient
+                {
+                    UserId = user.Id,
+                    Age = registerPatientDto.Age,
+                    Height = registerPatientDto.Height,
+                    Weight = registerPatientDto.Weight
+                };
+                await _patientRepository.Create(patient);
+                await _unitOfWork.CommitAsync();
+            }
+            catch (Exception ex)
+            {
+                await _unitOfWork.RollbackAsync();
+                return new RegisterResponse
+                {
+                    Success = false,
+                    Message = "Failed to register patient",
+                    Errors = new List<string> { ex.Message }
+                };
+            }
+            return new RegisterResponse
+            {
+                Success = true,
+                Message = "Patient registered successfully"
+            };
+        }
+
+        public async Task<bool> ConfirmEmailAsync(string token , string userId)
+        {
+            var user = await _userManager.FindByIdAsync(userId);
+            if (user is  null) {
+                return false;
+            }
+
+            var result = await _userManager.ConfirmEmailAsync(user,token);
+            if(!result.Succeeded)
+            {
+                return false;
+            } 
+            
+            return true;
+        }
+        public async Task<ForgetPasswordResponse> ForgetPasswordAsync(ForgetPasswordRequest request)
+        {
+            var user = await _userManager.FindByEmailAsync(request.Email);
+            if (user is null)
+            {
+                return new ForgetPasswordResponse
+                {
+                    Success = false,
+                    Message = "ُEmail not found"
+                };
+            }
+            var random = new Random();
+            var code = random.Next(10000, 99999).ToString();
+            user.CodeResetPassword = code;
+            user.CodeResetPasswordExpiration = DateTime.UtcNow.AddMinutes(10);
+            await _emailSender.SendEmailAsync(user.Email, "Reset Password", $"<p>Your Code is {code}</p>");
+            await _userManager.UpdateAsync(user);
+            return new ForgetPasswordResponse
+            {
+                Success = true,
+                Message = "Reset password code sent successfully to your Email"
+            };
+        }
+        public async Task<ResetPasswordResponse> ResetPasswordAsync(ResetPasswordRequest request)
+        {
+            var user = await _userManager.FindByEmailAsync(request.Email);
+            if (user is null)
+            {
+                return new ResetPasswordResponse
+                {
+                    Success = false,
+                    Message = "Email not found"
+                };
+            }
+            else if (user.CodeResetPassword != request.Code )
+            {
+                return new ResetPasswordResponse
+                {
+                    Success = false,
+                    Message = "Invalid Code"
+                };
+            }
+            else if(user.CodeResetPasswordExpiration < DateTime.UtcNow)
+            {
+                return new ResetPasswordResponse
+                {
+                    Success = false,
+                    Message = "Expired Code"
+                };
+            }
+            var token = await _userManager.GeneratePasswordResetTokenAsync(user);
+            var result = await _userManager.ResetPasswordAsync(user, token, request.NewPassword);
+            if (!result.Succeeded)
+            {
+                return new ResetPasswordResponse
+                {
+                    Success = false,
+                    Message = "Failed to reset password",
+                    Errors = result.Errors.Select(e => e.Description).ToList()
+                };
+            }
+            user.CodeResetPassword = null;
+            user.CodeResetPasswordExpiration = null;
+            await _userManager.UpdateAsync(user);
+            await _emailSender.SendEmailAsync(user.Email, "Password Reset Successful", $"<p>Your password has been reset successfully</p>");
+            return new ResetPasswordResponse
+            {
+                Success = true,
+                Message = "Password reset successfully"
+            };
+        }
+
+
+        public async Task<ApiResponce<bool>> UploadProfilePictureAsync(IFormFile file, string userId)
+        {
+            var user = await _userManager.FindByIdAsync(userId);
+
+            if (user is null)
+            {
+                return new ApiResponce<bool>
+                {
+                    Success = false,
+                    Message = "User not found"
+                };
+            }
+
+            if (file is null || file.Length == 0)
+            {
+                return new ApiResponce<bool>
+                {
+                    Success = false,
+                    Message = "File is empty"
+                };
+            }
+
+            // Save the old picture name
+            var oldPicture = user.ProfilePicture;
+
+            string? newPicture = null;
+
+            try
+            {
+                // Upload new picture first
+                newPicture = await _fileService.UploadAsync(
+                    file, "ProfilePictures");
+
+                if (string.IsNullOrEmpty(newPicture))
+                {
+                    return new ApiResponce<bool>
+                    {
+                        Success = false,
+                        Message = "Failed to upload picture"
+                    };
+                }
+
+                // Update database
+                user.ProfilePicture = newPicture;
+
+                var result = await _userManager.UpdateAsync(user);
+
+                if (!result.Succeeded)
+                {
+                    user.ProfilePicture = oldPicture;
+
+                    await _fileService.DeleteAsync(
+                        "ProfilePictures", newPicture);
+
+                    return new ApiResponce<bool>
+                    {
+                        Success = false,
+                        Message = "Failed to save profile picture",
+                        Errors = result.Errors.Select(e => e.Description).ToList()
+                    };
+                }
+
+                // Delete old picture after successful update
+                if (!string.IsNullOrEmpty(oldPicture))
+                {
+                    
+                        await _fileService.DeleteAsync(
+                            "ProfilePictures", oldPicture);
+                   
+                }
+
+                return new ApiResponce<bool>
+                {
+                    Success = true,
+                    Message = "Profile picture updated successfully",
+                    Data = true
+                };
+            }
+            
+            catch (Exception)
+            {
+              // cleanup of the new file
+                if (!string.IsNullOrEmpty(newPicture))
+                {
+                  
+                        await _fileService.DeleteAsync(
+                            "ProfilePictures", newPicture);
+                  
+                }
+
+                return new ApiResponce<bool>
+                {
+                    Success = false,
+                    Message = "Failed to update profile picture",
+                    Data = false
+                };
+            }
+        }
+
+
+        public async Task<ApiResponce<bool>> DeleteProfilePictureAsync(string userId)
+        {
+            var user = await _userManager.FindByIdAsync(userId);
+            if (user is null)
+            {
+                return new ApiResponce<bool>
+                {
+                    Success = false,
+                    Message = "User not found"
+                };
+            }
+            if (string.IsNullOrEmpty(user.ProfilePicture))
+            {
+                return new ApiResponce<bool>
+                {
+                    Success = false,
+                    Message = "No profile picture to delete"
+                };
+            }
+            await _fileService.DeleteAsync("ProfilePictures", user.ProfilePicture);
+            user.ProfilePicture = null;
+            await _userManager.UpdateAsync(user);
+            return new ApiResponce<bool>
+            {
+                Success = true,
+                Message = "Profile picture deleted successfully"
+            };
+        }
+        public async Task<LoginResponse> RefreshTokenAsync(TokenApiRequest request)
+        {
+            var Token = request.Token;
+            var RefreshToken = request.RefreshToken;
+            System.Security.Claims.ClaimsPrincipal principal;
+            try
+            {
+                principal = _jwtService.GetPrincipalFromExpiredToken(Token);
+            }
+            catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
+            {
+                return new LoginResponse
+                {
+                    Success = false,
+                    Message = "Invalid token"
+                };
+            }
+            var userName = principal.Identity?.Name;
+            var user = await _userManager.Users.FirstOrDefaultAsync(u => u.UserName == userName);
+            if(user is null || user.RefreshToken != RefreshToken || user.RefreshTokenExpiration <= DateTime.UtcNow)
+            {
+                return new LoginResponse
+                {
+                    Success = false,
+                    Message = "User not found"
+                };
+
+            }
+            var newToken = await _jwtService.GenerateTokenAsync(user);
+            var newRefreshToken = _jwtService.GenerateRefreshToken();
+            user.RefreshToken = newRefreshToken;
+            user.RefreshTokenExpiration = DateTime.UtcNow.AddDays(7);
+
+            await _userManager.UpdateAsync(user);
+
+            return new LoginResponse
+            {
+                Success = true,
+                Message = "Token refreshed successfully",
+                Token = newToken,
+                RefreshToken = newRefreshToken
+            };
+        }
+    }
+}

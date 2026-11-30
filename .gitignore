@@ -1,0 +1,11 @@
+*.pubxml
+.vs/
+**/bin/
+**/obj/
+[Bb]in/
+**/appsettings.Production.json
+[Oo]bj/
+*.pubxml.user
+appsettings.Development.json
+publish-output/
+*.user
